@@ -1,81 +1,57 @@
-// app/api/mastering/route.js
 import {
-  buildMasteringHeaders,
-  resolveParentBase,
+  availableEngines,
+  forwardMasteringPost,
+  postHeaders,
+  proxyError,
   resolvePartnerKey,
 } from "@/lib/chosenMastersProxy";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-function setCors(res) {
-  res.headers.set("Access-Control-Allow-Origin", "*");
-  res.headers.set("Vary", "Origin");
-  res.headers.set("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.headers.set(
-    "Access-Control-Allow-Headers",
-    "content-type, x-api-key, x-api-domain, authorization, idempotency-key, Idempotency-Key"
-  );
-  res.headers.set("Access-Control-Max-Age", "86400");
-  res.headers.set("Cache-Control", "no-store");
-}
 export async function OPTIONS() {
-  const r = new Response(null, { status: 200 });
-  setCors(r);
-  return r;
+  return new Response(null, { headers: postHeaders });
 }
 
-function withTimeout(ms = 25000) {
-  const c = new AbortController();
-  const t = setTimeout(() => c.abort(), ms);
-  return { signal: c.signal, clear: () => clearTimeout(t) };
-}
-function redact(s) {
-  try {
-    const str = String(s || "");
-    if (str.length <= 18) return "***";
-    return `${str.slice(0, 6)}…${str.slice(-6)}`;
-  } catch {
-    return "***";
-  }
+export async function HEAD() {
+  return new Response(null, {
+    headers: {
+      ...postHeaders,
+      "X-Mastering-Configured": String(Boolean(resolvePartnerKey())),
+      "X-Mastering-Engines": ["classic", ...await availableEngines()].join(", "),
+    },
+  });
 }
 
 export async function POST(request) {
-  const parentBase = resolveParentBase();
-  const partnerKey = resolvePartnerKey();
-  const idem =
-    request.headers.get("Idempotency-Key") ||
-    request.headers.get("idempotency-key") ||
-    undefined;
-
-  if (!partnerKey) {
-    const r = new Response(
-      JSON.stringify({ error: "Missing CM_API_KEY in server env" }),
-      { status: 500, headers: { "Content-Type": "application/json" } }
-    );
-    setCors(r);
-    return r;
-  }
-
   let body;
   try {
     body = await request.json();
-  } catch (e) {
-    const r = new Response(
-      JSON.stringify({
-        error: "Invalid JSON body",
-        detail: String(e?.message || e),
-      }),
-      { status: 400, headers: { "Content-Type": "application/json" } }
-    );
-    setCors(r);
-    return r;
+  } catch {
+    return proxyError(400, "Invalid JSON body");
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return proxyError(400, "Expected a mastering job.");
   }
 
-  // Normalize minimally: guarantee `key` exists; strip opinionated fields.
-  const ext = (body.ext || (body.s3Key && body.s3Key.split(".").pop()) || "")
-    .toLowerCase()
-    .trim();
+  if (body.engine === "chosen-mix") {
+    if (!Array.isArray(body.stems) || body.stems.length < 2 || body.stems.length > 12 ||
+        body.s3Key !== undefined || body.key !== undefined ||
+        typeof body.quoteId !== "string" || !body.quoteId ||
+        !Number.isSafeInteger(body.maxCredits) || body.maxCredits < 1) {
+      return proxyError(400, "Confirm a quote for 2–12 WAV stems.", "quote_required");
+    }
+    return forwardMasteringPost(request, body);
+  }
+  if (body.stems !== undefined || body.quoteId !== undefined) {
+    return proxyError(400, "Select chosen-mix for stems.", "unsupported_engine");
+  }
+
+  // Keep support for older clients' key and size aliases. The upstream
+  // accepts s3Key and expects size in MiB. An omitted engine stays omitted.
+  const s3Key = body.s3Key || body.key;
+  if (!s3Key || typeof s3Key !== "string") return proxyError(400, "s3Key is required");
+  const ext = String(body.ext || s3Key.split(".").pop() || "").toLowerCase().trim();
   const sizeMB =
     typeof body.sizeMB === "number"
       ? body.sizeMB
@@ -85,88 +61,14 @@ export async function POST(request) {
       ? Number((body.sizeBytes / 1048576).toFixed(2))
       : undefined;
 
-  const { profile, engine, ...rest } = body || {};
   const payload = {
-    ...rest,
-    key: body.key || body.s3Key || undefined,
+    ...body,
+    s3Key,
+    key: body.key || s3Key,
     ext: ext || undefined,
-    sizeMB: sizeMB ?? undefined,
-    size: sizeMB ?? rest.size, // keep `size` in MB if present
+    sizeMB,
+    size: sizeMB ?? body.size,
   };
-
-  console.log("[/api/mastering] parentBase:", parentBase);
-  console.log("[/api/mastering] outgoing payload:", {
-    ...payload,
-    key: redact(payload.key),
-    s3Key: redact(payload.s3Key),
-    mode: payload.mode,
-    ext: payload.ext,
-    sizeMB: payload.sizeMB,
-  });
-
-  // Optional connectivity probe — non-fatal
-  try {
-    const ping = await fetch(`${parentBase}/robots.txt`, {
-      method: "HEAD",
-      cache: "no-store",
-    });
-    console.log("[/api/mastering] ping status:", ping.status);
-  } catch (e) {
-    console.warn("[/api/mastering] ping error:", e?.message || String(e));
-  }
-
-  const headers = buildMasteringHeaders(request, {
-    contentType: true,
-    idempotencyKey: idem,
-  });
-
-  const { signal, clear } = withTimeout(25000);
-  let upstream;
-  try {
-    upstream = await fetch(`${parentBase}/api/b2b/mastering`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-      cache: "no-store",
-      signal,
-    });
-  } catch (e) {
-    clear();
-    const r = new Response(
-      JSON.stringify({
-        error: "Upstream connect error",
-        detail: e?.message || String(e),
-        parentBase,
-      }),
-      { status: 502, headers: { "Content-Type": "application/json" } }
-    );
-    setCors(r);
-    return r;
-  }
-  clear();
-
-  const text = await upstream.text();
-  const reqId =
-    upstream.headers.get("x-request-id") ||
-    upstream.headers.get("x-amzn-requestid") ||
-    upstream.headers.get("x-upstream-request-id") ||
-    "";
-
-  console.log("[/api/mastering] upstream status:", upstream.status);
-  if (reqId) console.log("[/api/mastering] upstream request-id:", reqId);
-  try {
-    const pk = text.length > 300 ? `${text.slice(0, 300)}…` : text;
-    console.log("[/api/mastering] upstream body (peek):", pk);
-  } catch {}
-
-  const r = new Response(text || "{}", {
-    status: upstream.status,
-    headers: {
-      "Content-Type": "application/json",
-      "Cache-Control": "no-store",
-      ...(reqId ? { "x-upstream-request-id": reqId } : {}),
-    },
-  });
-  setCors(r);
-  return r;
+  delete payload.profile;
+  return forwardMasteringPost(request, payload);
 }

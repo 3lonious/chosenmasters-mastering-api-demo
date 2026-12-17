@@ -1,1220 +1,342 @@
 "use client";
 
-import React, {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
 import Link from "next/link";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useDropzone } from "react-dropzone";
-import axios from "axios";
+import { Icon, Record } from "./Artwork";
+import Player from "./Player";
+import StemRack, { QuoteCard, Slider } from "./StemRack";
+import {
+  CLASSIC, CHOSEN, MIX, capabilities, extensions, fileProblem, followJob, modes, probeClassic, startJob,
+  quoteMix, stemProblem, submitMix,
+} from "../lib/masteringClient.mjs";
 
-/* -------------------------------- helpers -------------------------------- */
+const engines = [
+  { id: CLASSIC, name: "Classic", description: "5 intensities · MP3 & WAV", cost: 1, icon: "classic" },
+  { id: CHOSEN, name: "Chosen Master", description: "Single master · 24-bit WAV", cost: 2, icon: "native" },
+  { id: MIX, name: "Chosen Mix", description: "2–12 stems · Stereo WAV", icon: "mix" },
+];
+const descriptions = {
+  process: "Balanced compression and a bright top end.",
+  warm: "More low-end weight with a softer top end.",
+  lite: "Lighter compression for a more open mix.",
+};
+const phases = {
+  quoting: "Calculating quote", quoted: "Quote ready",
+  signing: "Preparing upload", uploading: "Uploading", submitting: "Submitting job",
+  processing: "Mastering your track", checking: "Checking delivery", ready: "Master ready",
+  paused: "Checking paused", failed: "Couldn’t finish", partial: "More levels on the way",
+};
 
-function log(...args) {
-  console.log("[b2b-demo]", ...args);
-}
+export default function Studio() {
+  const [access, setAccess] = useState(null);
+  const [engine, setEngine] = useState(CLASSIC);
+  const [mode, setMode] = useState("process");
+  const [source, setSource] = useState(null);
+  const [stems, setStems] = useState([]);
+  const [mixTitle, setMixTitle] = useState("");
+  const [amountPercent, setAmountPercent] = useState(18);
+  const uploads = useRef(new WeakMap());
+  const [title, setTitle] = useState("");
+  const [run, setRun] = useState({});
+  const [levels, setLevels] = useState([]);
+  const [playing, setPlaying] = useState(false);
+  const [notice, setNotice] = useState("");
+  const work = useRef(null);
+  const lookup = useRef(null);
+  const { phase, job, error, quote } = run;
+  const mix = engine === MIX;
+  const native = engine === CHOSEN;
+  const busy = ["signing", "uploading", "quoting", "submitting", "processing", "partial", "checking"].includes(phase);
+  const file = source?.file;
+  const problem = mix ? stemProblem(stems) : fileProblem(file, engine);
+  const enough = mix ? stems.length >= 2 : Boolean(file);
+  const low = quote && quote.balance < quote.maxCredits;
+  const locked = busy || (job?.engine === MIX && phase === "paused");
+  const missingKey = access?.configured === false;
+  const unavailable = mix ? !access?.mix : native && !access?.native;
+  const price = mix ? (quote && !low ? "Max " + quote.maxCredits + (quote.maxCredits === 1 ? " credit" : " credits") : "Free quote") : native ? "2 credits" : "1 credit";
+  const checkService = useCallback(() => {
+    lookup.current?.abort();
+    const controller = new AbortController();
+    lookup.current = controller;
+    capabilities(controller.signal).then(result => {
+      if (!controller.signal.aborted) setAccess(result);
+    }).catch(() => {
+      if (!controller.signal.aborted) setAccess({ configured: true, native: false, offline: true });
+    });
+  }, []);
 
-// Probe your proxy: /api/cf-probe?key=... (returns {success, mastered, urls:[]})
-async function probeCloudFront(s3Key, { setStatus, onFound }) {
-  try {
-    if (!s3Key) return false;
-    const res = await fetch(
-      `/api/cf-probe?key=${encodeURIComponent(s3Key)}&ext=mp3,wav,m4a,flac`,
-      { cache: "no-store" }
-    );
-    if (!res.ok) return false;
+  useEffect(() => {
+    checkService();
+    return () => { lookup.current?.abort(); work.current?.abort(); };
+  }, [checkService]);
+  useEffect(() => () => {
+    if (source) URL.revokeObjectURL(source.url);
+  }, [source]);
 
-    const data = await res.json();
-    // clean encoded braces + de-dupe
-    const cleaned = (data.urls || [])
-      .filter(Boolean)
-      .filter((u) => !/%7B|%7D|{|}/i.test(u));
-    const uniq = [...new Set(cleaned)];
-
-    if (data.mastered && uniq.length) {
-      onFound(uniq);
-      setStatus("Mastered files ready.");
-      return true;
-    }
-  } catch (e) {
-    log("probeCloudFront error:", e);
+  const select = useCallback(next => {
+    work.current?.abort();
+    work.current = null;
+    setPlaying(false);
+    setSource(next ? { file: next, url: URL.createObjectURL(next) } : null);
+    setTitle(next?.name.replace(/\.[^.]+$/, "") || "");
+    setRun({});
+    setLevels([]);
+    setNotice("");
+  }, []);
+  // Any change to the selection or controls invalidates consent. Uploaded
+  // objects are cached per File, never across sessions or file replacements.
+  function resetMix() {
+    setRun({});
+    setLevels([]);
+    setNotice("");
+    setPlaying(false);
   }
-  return false;
-}
+  function editStems(next) {
+    resetMix();
+    setStems(next);
+  }
+  function changeEngine(next) {
+    if (next === engine) return;
+    if (next === MIX || mix) resetMix();
+    setEngine(next);
+  }
 
-// Cancelable CF poller with heartbeat
-function makeCfPoller({
-  s3Key,
-  setStatus,
-  onFound,
-  intervalMs = 3000,
-  maxMs = 12 * 60 * 1000,
-}) {
-  let canceled = false;
-  const start = Date.now();
-
-  async function tick() {
-    if (canceled) return;
-    try {
-      const ok = await probeCloudFront(s3Key, { setStatus, onFound });
-      if (ok || canceled) return;
-      const elapsed = Math.round((Date.now() - start) / 1000);
-      setStatus(`Watching CloudFront… (${elapsed}s)`);
-      if (Date.now() - start >= maxMs) {
-        setStatus(
-          "Still processing. Check pipeline paths & CloudFront origin."
-        );
+  const { getRootProps, getInputProps, isDragActive, open } = useDropzone({
+    multiple: mix, disabled: locked, accept: mix ? { "audio/wav": [".wav", ".wave"] } : { "audio/*": extensions },
+    onDrop: (files, rejected) => {
+      if (mix) {
+        if (rejected.length) return setNotice("Only WAV stems can be mixed. No stems were added.");
+        const next = [...stems, ...files.map(file => ({ file, role: "auto", gainTrimDb: 0, pan: 0 }))];
+        const issue = stemProblem(next);
+        if (issue) return setNotice(issue);
+        editStems(next);
         return;
       }
-    } catch (e) {
-      log("cfPoller tick error:", e);
-    }
-    setTimeout(tick, intervalMs);
-  }
-
-  setTimeout(tick, 0);
-  return () => {
-    canceled = true;
-  };
-}
-
-function buildVariantsFrom(url) {
-  // supports .../v3.ext or ..._v3.ext
-  const m = url.match(/(?:\/|_)v(\d+)\.(mp3|wav|m4a|flac)$/i);
-  if (!m) return [url];
-  const ext = m[2];
-  const base = url.replace(/(?:\/|_)v\d+\.(mp3|wav|m4a|flac)$/i, "");
-  return Array.from({ length: 5 }, (_, i) => `${base}_v${i + 1}.${ext}`);
-}
-
-function extractExtension(url) {
-  if (!url) return null;
-  const [path] = url.split("?");
-  const match = path.match(/\.([a-z0-9]+)$/i);
-  return match ? match[1].toLowerCase() : null;
-}
-
-function swapExtension(url, nextExt) {
-  if (!url || !nextExt) return url;
-  const normalized = nextExt.toLowerCase();
-  const [path, query] = url.split("?");
-  const extMatch = path.match(/\.([a-z0-9]+)$/i);
-  if (!extMatch) return url;
-  if (extMatch[1].toLowerCase() === normalized) return url;
-  const updatedPath = path.replace(/\.(mp3|wav|m4a|flac)$/i, `.${normalized}`);
-  return query ? `${updatedPath}?${query}` : updatedPath;
-}
-
-// Parent poller factory — pass a jobId; calls onDone(url, payload) when mastered
-function makeParentPoller({ jobId, setStatus, onDone }) {
-  return () => {
-    let canceled = false;
-    const controller = new AbortController();
-
-    async function tick() {
-      if (canceled) return;
-      try {
-        const r = await fetch(`/api/mastering/${jobId}`, {
-          cache: "no-store",
-          signal: controller.signal,
-        });
-        if (!r.ok) throw new Error(await r.text());
-        const d = await r.json();
-        log("[parent poll payload]", d);
-
-        // surface expectedKey/expectedUrl/deliverables while we wait
-        if (d?.expectedKey) log("expectedKey:", d.expectedKey);
-        if (d?.expectedUrl) log("expectedUrl:", d.expectedUrl);
-        if (Array.isArray(d?.deliverables))
-          log("deliverables:", d.deliverables);
-
-        setStatus(
-          `Status: ${d.mastered ? "mastered" : "processing"}${
-            d.error ? ` (error: ${d.error})` : ""
-          }`
-        );
-        if (d.mastered && d.url) {
-          onDone(d.url, d);
-          return; // stop polling
-        }
-      } catch (e) {
-        // ignore transient errors and keep polling
-      }
-      setTimeout(tick, 3000);
-    }
-
-    setTimeout(tick, 0);
-    return () => {
-      canceled = true;
-      controller.abort();
-    };
-  };
-}
-
-// choose default intensity (prefer L3, else lowest level regardless of availability)
-function chooseDefaultIntensity(list) {
-  if (!Array.isArray(list) || !list.length) return null;
-  const l3 = list.find((x) => x.level === 3);
-  if (l3) return 3;
-  const mins = [...list].sort((a, b) => a.level - b.level);
-  return mins.length ? mins[0].level : null;
-}
-
-/* ---------------------------------- page ---------------------------------- */
-
-export default function Page() {
-  const [file, setFile] = useState(null);
-  const [mode, setMode] = useState("process"); // process | lite | warm
-  const [title, setTitle] = useState("");
-  const [status, setStatus] = useState("");
-  const [progress, setProgress] = useState(0);
-  const [jobId, setJobId] = useState(null);
-  const [downloadUrl, setDownloadUrl] = useState(null);
-  const [downloadFormat, setDownloadFormat] = useState(null);
-
-  // Player sources
-  const [originalPreviewUrl, setOriginalPreviewUrl] = useState(null);
-  const [masteredFiles, setMasteredFiles] = useState([]); // array of URLs
-  const [selectedMasteredIndex, setSelectedMasteredIndex] = useState(0);
-  const [isOriginal, setIsOriginal] = useState(true);
-
-  // Intensities from /api/mastering/[jobId]/audio
-  const [intensities, setIntensities] = useState([]); // [{level, available, url}]
-  const [originalFromAPI, setOriginalFromAPI] = useState(null);
-  const [selectedIntensityLevel, setSelectedIntensityLevel] = useState(null);
-  const [requestedLevels, setRequestedLevels] = useState([]);
-
-  // refs
-  const parentPollCancelRef = useRef(null);
-  const cfPollCancelRef = useRef(null);
-  const intensityPollCancelRef = useRef(null);
-  const s3KeyRef = useRef(null);
-
-  // NEW: track when CloudFront first becomes available to start a 30s grace window
-  const cfFirstDetectedAtRef = useRef(null);
-
-  const selectedMasteredUrl = useMemo(() => {
-    if (!masteredFiles.length) return null;
-    const safeIndex = Math.min(
-      Math.max(selectedMasteredIndex, 0),
-      masteredFiles.length - 1
-    );
-    return masteredFiles[safeIndex] || null;
-  }, [masteredFiles, selectedMasteredIndex]);
-
-  const baseDownloadExtension = useMemo(
-    () => extractExtension(selectedMasteredUrl),
-    [selectedMasteredUrl]
-  );
-
-  const availableDownloadFormats = useMemo(() => {
-    if (!selectedMasteredUrl) return [];
-    const options = [];
-    const seen = new Set();
-    const push = (value, label) => {
-      if (!value || seen.has(value)) return;
-      seen.add(value);
-      options.push({ value, label });
-    };
-
-    if (baseDownloadExtension) {
-      push(baseDownloadExtension, baseDownloadExtension.toUpperCase());
-    } else {
-      push("mp3", "MP3");
-    }
-
-    if (baseDownloadExtension !== "wav") {
-      push("wav", "WAV");
-    }
-
-    return options;
-  }, [baseDownloadExtension, selectedMasteredUrl]);
-
-  useEffect(() => {
-    if (!selectedMasteredUrl) {
-      setDownloadFormat(null);
-      setDownloadUrl(null);
-      return;
-    }
-
-    const ext = baseDownloadExtension || "mp3";
-    setDownloadFormat((prev) => {
-      if (!prev) return ext;
-      if (prev === "wav") return prev;
-      return ext;
-    });
-  }, [baseDownloadExtension, selectedMasteredUrl]);
-
-  useEffect(() => {
-    if (!selectedMasteredUrl) {
-      setDownloadUrl(null);
-      return;
-    }
-
-    const targetExt = (
-      downloadFormat ||
-      baseDownloadExtension ||
-      "mp3"
-    ).toLowerCase();
-    const currentExt = extractExtension(selectedMasteredUrl);
-    const nextUrl =
-      currentExt && currentExt === targetExt
-        ? selectedMasteredUrl
-        : swapExtension(selectedMasteredUrl, targetExt);
-    setDownloadUrl(nextUrl);
-  }, [baseDownloadExtension, downloadFormat, selectedMasteredUrl]);
-
-  const onDrop = useCallback(
-    (accepted) => {
-      if (!accepted?.length) return;
-      const f = accepted[0];
-      log("onDrop:", f?.name, f?.size);
-
-      // cleanup previous
-      try {
-        if (originalPreviewUrl) URL.revokeObjectURL(originalPreviewUrl);
-      } catch {}
-      if (parentPollCancelRef.current) {
-        parentPollCancelRef.current();
-        parentPollCancelRef.current = null;
-      }
-      if (cfPollCancelRef.current) {
-        cfPollCancelRef.current();
-        cfPollCancelRef.current = null;
-      }
-      if (intensityPollCancelRef.current) {
-        intensityPollCancelRef.current();
-        intensityPollCancelRef.current = null;
-      }
-
-      setFile(f);
-      setTitle(f.name.replace(/\.[^/.]+$/, ""));
-      setStatus(
-        `Selected: ${f.name} (${(f.size / (1024 * 1024)).toFixed(2)} MB)`
-      );
-      setProgress(0);
-      setJobId(null);
-      setDownloadUrl(null);
-      setDownloadFormat(null);
-      setOriginalPreviewUrl(URL.createObjectURL(f));
-      setMasteredFiles([]);
-      setSelectedMasteredIndex(0);
-      setIsOriginal(true);
-      setIntensities([]);
-      setOriginalFromAPI(null);
-      setSelectedIntensityLevel(null);
-      setRequestedLevels([]);
-      s3KeyRef.current = null;
-      cfFirstDetectedAtRef.current = null; // reset CF grace window
-    },
-    [originalPreviewUrl]
-  );
-
-  const { getRootProps, getInputProps, isDragActive } = useDropzone({
-    onDrop,
-    multiple: false,
-    accept: {
-      "audio/*": [".wav", ".aiff", ".aif", ".mp3", ".flac", ".ogg", ".m4a"],
+      if (files.length === 1) select(files[0]);
+      else setNotice("Choose one audio track at a time.");
     },
   });
 
-  const border = useMemo(
-    () => (isDragActive ? "3px dashed #4f46e5" : "3px dashed #9ca3af"),
-    [isDragActive]
-  );
-
-  // Pull intensities for a job (keep polling beyond Level 3; stop when all ready or CF grace window elapses)
-  const loadIntensities = useCallback((jid) => {
-    if (!jid) return;
-
-    if (intensityPollCancelRef.current) {
-      intensityPollCancelRef.current();
-      intensityPollCancelRef.current = null;
-    }
-
-    let canceled = false;
-    let timeoutId = null;
-
-    const cancel = () => {
-      canceled = true;
-      if (timeoutId) {
-        clearTimeout(timeoutId);
-        timeoutId = null;
-      }
+  async function runJob(action) {
+    if (work.current || !enough) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    work.current = controller;
+    setNotice("");
+    let current = job;
+    const update = patch => {
+      if (!signal.aborted) setRun(previous => ({ ...previous, ...patch }));
     };
-
-    intensityPollCancelRef.current = cancel;
-
-    async function tick(initial = false) {
-      if (canceled) return;
-      try {
-        if (initial) setStatus("Loading intensity URLs…");
-        const res = await fetch(
-          `/api/mastering/${encodeURIComponent(jid)}/audio?intensity=all`,
-          { cache: "no-store" }
-        );
-        if (!res.ok) {
-          console.warn("intensity fetch non-OK:", res.status);
-        } else {
-          const data = await res.json(); // { originalUrl, intensities, requestedLevels?, ... }
-          setOriginalFromAPI(data.originalUrl || null);
-
-          if (data?.expectedKey) log("expectedKey (/audio):", data.expectedKey);
-          if (data?.expectedUrl) log("expectedUrl (/audio):", data.expectedUrl);
-
-          const list = Array.isArray(data.intensities) ? data.intensities : [];
-          setIntensities(list);
-
-          // Track requested levels (fallback to all 1..5 if not provided)
-          const requested =
-            Array.isArray(data?.requestedLevels) && data.requestedLevels.length
-              ? data.requestedLevels
-              : [1, 2, 3, 4, 5];
-          setRequestedLevels(requested);
-
-          // Detect first playable (this implies CloudFront availability)
-          const playable = list
-            .filter((x) => x.available && x.url)
-            .sort((a, b) => a.level - b.level);
-
-          // Record CF detection time if we see any playable URL via /audio
-          if (playable.length && !cfFirstDetectedAtRef.current) {
-            cfFirstDetectedAtRef.current = Date.now();
-          }
-
-          // Keep the masteredFiles button cluster aligned to intensity URLs
-          const urls = playable.map((x) => x.url);
-          if (urls.length) {
-            setMasteredFiles(urls);
-          }
-
-          // Prefer Level 3 selection when it becomes available — but DO NOT stop polling
-          const preferredLevel = chooseDefaultIntensity(list);
-          const preferredEntry =
-            preferredLevel != null
-              ? list.find(
-                  (x) =>
-                    x.level === preferredLevel && x.available && Boolean(x.url)
-                )
-              : null;
-
-          if (preferredEntry) {
-            setSelectedIntensityLevel(preferredLevel);
-            if (urls.length) {
-              const defIdx = urls.findIndex((u) => u === preferredEntry.url);
-              if (defIdx >= 0) {
-                setSelectedMasteredIndex(defIdx);
-              }
-            }
-            setIsOriginal(false);
-          }
-
-          // Progress status: which levels are ready vs pending?
-          const readyLevels = new Set(playable.map((p) => p.level));
-          const pending = requested.filter((lvl) => !readyLevels.has(lvl));
-          const readyList = [...readyLevels].sort((a, b) => a - b);
-          if (readyList.length) {
-            setStatus(
-              `Ready: L${readyList.join(", ")} • Waiting: ${
-                pending.length ? "L" + pending.join(", ") : "-"
-              }`
-            );
-          } else {
-            setStatus(
-              preferredLevel != null
-                ? `Waiting for Level ${preferredLevel} intensity…`
-                : "No intensity URLs reported yet."
-            );
-          }
-
-          // Stop criteria:
-          // 1) All requested levels are ready -> stop.
-          if (pending.length === 0 && requested.length > 0) {
-            setStatus("All requested intensities are ready.");
-            cancel();
-            intensityPollCancelRef.current = null;
-            return;
-          }
-
-          // 2) If CloudFront was detected, stop after ~30s grace window even if a few are still warming.
-          if (
-            cfFirstDetectedAtRef.current &&
-            Date.now() - cfFirstDetectedAtRef.current >= 30_000
-          ) {
-            setStatus(
-              "CloudFront ready; stopping auto-poll after ~30s grace window."
-            );
-            cancel();
-            intensityPollCancelRef.current = null;
-            return;
-          }
-        }
-      } catch (e) {
-        console.warn("loadIntensities error:", e);
-      }
-
-      if (!canceled) {
-        timeoutId = setTimeout(() => tick(false), 3000);
-      }
-    }
-
-    tick(true);
-  }, []);
-
-  // Parent poller instance (created per job)
-  const makeAndStartParentPolling = useCallback(
-    (jid) => {
-      const start = makeParentPoller({
-        jobId: jid,
-        setStatus,
-        onDone: (url, payload) => {
-          // stop CF poller if still running
-          if (cfPollCancelRef.current) {
-            cfPollCancelRef.current();
-            cfPollCancelRef.current = null;
-          }
-          // surface expectedKey/Url/deliverables when mastered flips, too
-          if (payload?.expectedKey) log("expectedKey:", payload.expectedKey);
-          if (payload?.expectedUrl) log("expectedUrl:", payload.expectedUrl);
-          if (Array.isArray(payload?.deliverables))
-            log("deliverables:", payload.deliverables);
-
-          const variants = buildVariantsFrom(url);
-          setMasteredFiles(variants);
-          setSelectedMasteredIndex(Math.min(1, variants.length - 1));
-          setIsOriginal(false);
-
-          // mark CF detected for 30s grace window on intensities
-          cfFirstDetectedAtRef.current = Date.now();
-
-          // pull intensities once mastered flips (and keep polling)
-          loadIntensities(jid);
-        },
+    const publish = (entries, data) => {
+      if (signal.aborted) return;
+      setLevels(previous => {
+        const byLevel = new Map(previous.map(item => [item.level, item]));
+        for (const entry of entries) byLevel.set(entry.level, entry);
+        return [...byLevel.values()].sort((a, b) => a.level - b.level);
       });
-      parentPollCancelRef.current = start();
-    },
-    [loadIntensities]
-  );
-
-  useEffect(() => {
-    return () => {
-      if (parentPollCancelRef.current) parentPollCancelRef.current();
-      if (cfPollCancelRef.current) cfPollCancelRef.current();
-      if (intensityPollCancelRef.current) {
-        intensityPollCancelRef.current();
-        intensityPollCancelRef.current = null;
-      }
-      try {
-        if (originalPreviewUrl) URL.revokeObjectURL(originalPreviewUrl);
-      } catch {}
+      update({ phase: "partial", ...(data?.billing && { billing: data.billing, balance: data.credits?.credits }) });
     };
-  }, [originalPreviewUrl]);
-
-  // Manual probe button
-  const startCfProbe = useCallback(() => {
-    const key = s3KeyRef.current;
-    if (!key) {
-      setStatus("No s3Key yet — upload first.");
-      return;
-    }
-    if (cfPollCancelRef.current) cfPollCancelRef.current();
-    cfPollCancelRef.current = makeCfPoller({
-      s3Key: key,
-      setStatus,
-      onFound: (urls) => {
-        // sort: prefer mp3, then lower variant index
-        const vr = (u) => {
-          const a = u.match(/\/v(\d+)\.(mp3|wav|m4a|flac)$/i);
-          const b = u.match(/_v(\d+)\.(mp3|wav|m4a|flac)$/i);
-          const m = a || b;
-          return m ? parseInt(m[1], 10) : 999;
-        };
-        const extRank = (u) =>
-          /\.mp3$/i.test(u)
-            ? 0
-            : /\.m4a$/i.test(u)
-            ? 1
-            : /\.wav$/i.test(u)
-            ? 2
-            : 3;
-
-        const sorted = [...urls].sort(
-          (A, B) =>
-            extRank(A) - extRank(B) || vr(A) - vr(B) || A.length - B.length
-        );
-
-        log("CF found urls:", sorted);
-        setMasteredFiles(sorted);
-        setSelectedMasteredIndex(0);
-        setIsOriginal(false);
-        setStatus("Mastered file available (CloudFront)");
-
-        // Start 30s grace window for intensities
-        if (!cfFirstDetectedAtRef.current) {
-          cfFirstDetectedAtRef.current = Date.now();
-        }
-      },
-    });
-  }, [setStatus]);
-
-  async function handleStart() {
-    // tiny helpers for readable logs
-    const now = () =>
-      typeof performance !== "undefined" ? performance.now() : Date.now();
-    const peek = (s, n = 400) =>
-      typeof s === "string" && s.length > n
-        ? s.slice(0, n) + "…[truncated]"
-        : s;
-    const dumpHeaders = (h) => {
-      const out = {};
-      try {
-        for (const [k, v] of h.entries()) out[k] = v;
-      } catch {}
-      return out;
-    };
-
     try {
-      if (!file) return;
-      const t0 = now();
-
-      /* ----------------------------- STEP 1: SIGNED URL ----------------------------- */
-      console.groupCollapsed(
-        "%c[STEP 1] Request /api/upload-url",
-        "color:#0366d6;font-weight:bold;"
-      );
-      console.log(
-        "file.name:",
-        file?.name,
-        "file.type:",
-        file?.type,
-        "file.size(bytes):",
-        file?.size
-      );
-
-      setStatus("Requesting upload URL…");
-      const upReqBody = {
-        fileName: file.name,
-        fileType: file.type || "audio/wav",
-      };
-      console.log("POST /api/upload-url body:", upReqBody);
-
-      const up = await fetch("/api/upload-url", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(upReqBody),
-      });
-
-      console.log("upload-url status:", up.status);
-      console.log("upload-url headers:", dumpHeaders(up.headers));
-
-      if (!up.ok) {
-        const errTxt = await up.text().catch(() => "");
-        console.error("upload-url NON-OK body:", peek(errTxt));
-        console.groupEnd();
-        throw new Error(
-          `Upload-URL failed (${up.status}): ${errTxt || "Unknown error"}`
-        );
-      }
-
-      let upJson;
-      try {
-        upJson = await up.json();
-      } catch (e) {
-        console.error("upload-url JSON parse error:", e);
-        const raw = await up.text().catch(() => "");
-        console.error("upload-url raw body:", peek(raw));
-        console.groupEnd();
-        throw new Error("Upload-URL returned non-JSON");
-      }
-
-      const { uploadUrl, s3Key, headers, expiresIn } = upJson || {};
-      console.log("upload-url response:", {
-        uploadUrl: peek(uploadUrl, 120),
-        s3Key,
-        headers,
-        expiresIn,
-      });
-      s3KeyRef.current = s3Key;
-      console.groupEnd();
-
-      setStatus(`Got signed URL (expires in ${expiresIn}s). Uploading to S3…`);
-
-      /* ------------------------------ STEP 2: UPLOAD S3 ----------------------------- */
-      console.groupCollapsed(
-        "%c[STEP 2] PUT to S3 (signed URL)",
-        "color:#28a745;font-weight:bold;"
-      );
-      console.log("PUT", uploadUrl);
-      let lastPct = 0;
-      try {
-        await axios.put(uploadUrl, file, {
-          headers,
-          onUploadProgress: (e) => {
-            if (!e.total) return;
-            const pct = Math.round((e.loaded / e.total) * 100);
-            if (pct !== lastPct) {
-              lastPct = pct;
-              setProgress(pct);
-              if (pct % 10 === 0 || pct === 100)
-                console.log(`upload progress: ${pct}%`);
-            }
-          },
-        });
-        console.log("S3 PUT complete");
-      } catch (e) {
-        console.error("S3 PUT error:", {
-          message: e?.message,
-          status: e?.response?.status,
-          data: peek(e?.response?.data),
-        });
-        console.groupEnd();
-        throw new Error(`S3 upload failed: ${e?.message || "unknown"}`);
-      }
-      console.groupEnd();
-
-      setStatus("Upload complete. Submitting mastering job…");
-
-      /* ---------------------------- STEP 3: SUBMIT MASTER --------------------------- */
-      console.groupCollapsed(
-        "%c[STEP 3] POST /api/mastering",
-        "color:#d73a49;font-weight:bold;"
-      );
-      const idem =
-        typeof crypto !== "undefined" && crypto.randomUUID
-          ? crypto.randomUUID()
-          : `${Date.now()}-${Math.random()}`;
-
-      const extFromName = (file.name?.split(".").pop() || "").toLowerCase();
-      const sizeMB = Number((file.size / (1024 * 1024)).toFixed(2));
-
-      const submitBody = {
-        // keys
-        s3Key,
-        key: s3Key,
-
-        // mode (your token)
-        mode, // "process" | "lite" | "warm"
-
-        // helpful metadata
-        title: (title || file.name).replace(/\.[^/.]+$/, ""),
-        ext: extFromName || (s3Key.split(".").pop() || "").toLowerCase(),
-        contentType: file.type || "audio/wav",
-        sizeBytes: file.size,
-        sizeMB,
-        size: sizeMB,
-      };
-
-      console.log("Idempotency-Key:", idem);
-      console.log("POST /api/mastering body:", submitBody);
-
-      // Start CF probe immediately (now that s3KeyRef is set)
-      console.log("Starting CF probe early with s3Key:", s3KeyRef.current);
-      startCfProbe();
-
-      const sub = await fetch("/api/mastering", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          "Idempotency-Key": idem,
-        },
-        body: JSON.stringify(submitBody),
-      });
-
-      console.log("submit status:", sub.status);
-      const subHeaders = dumpHeaders(sub.headers);
-      console.log("submit headers:", subHeaders);
-
-      // read body for logging + possible jobId/expectedKey
-      const subText = await sub.text().catch(() => "");
-      console.log("submit raw body (peek):", peek(subText));
-
-      let payload = null;
-      try {
-        payload = subText ? JSON.parse(subText) : null;
-      } catch {}
-
-      const upstreamReqId =
-        subHeaders["x-upstream-request-id"] ||
-        subHeaders["x-request-id"] ||
-        subHeaders["x-amzn-requestid"] ||
-        null;
-      if (upstreamReqId)
-        console.log("submit upstream request id:", upstreamReqId);
-
-      if (sub.status === 202) {
-        console.warn(
-          "submit returned 202 Accepted (busy / async). Using CF probe + parent poll."
-        );
-        setStatus("Submit accepted. Watching CloudFront & polling job…");
-
-        // start parent polling and prefetch intensities even on 202
-        const jid = payload?.jobId || null;
-        if (jid) {
-          console.log("jobId:", jid);
-          setJobId(jid);
-
-          if (parentPollCancelRef.current) parentPollCancelRef.current();
-          console.log("Starting parent poller…");
-          makeAndStartParentPolling(jid);
-
-          console.log("Prefetching intensities for jobId:", jid);
-          loadIntensities(jid);
-        } else {
-          console.warn("202 without jobId; relying on CF probe only.");
-        }
-
-        console.groupEnd();
-        console.log(`Total elapsed ~${Math.round(now() - t0)}ms`);
+      if (action === "quote") {
+        current = null;
+        resetMix();
+        setRun({ phase: "signing" });
+        const cost = await quoteMix({ stems, amountPercent }, signal, update, uploads.current);
+        update({ phase: "quoted", quote: cost });
         return;
       }
-
-      if (!sub.ok) {
-        // Show upstream error but keep CF probe running
-        let message = subText || "Failed to trigger mastering";
-        try {
-          const j = JSON.parse(subText);
-          message = j?.details || j?.error || message;
-        } catch {}
-        setStatus(
-          `Submit failed (${sub.status})${
-            upstreamReqId ? ` [req:${upstreamReqId}]` : ""
-          }: ${message}`
-        );
-        console.groupEnd();
-        return;
+      if (action === "confirm") {
+        current = null;
+        setRun({ phase: "submitting" });
+        const receipt = await submitMix(quote, mixTitle, signal);
+        current = { ...receipt, title: mixTitle.trim() || "Untitled mix" };
+        update({ job: current, billing: receipt.billing });
       }
-
-      // 200-ish OK (rare for async) — parse and proceed
-      let okPayload = null;
-      try {
-        okPayload = subText ? JSON.parse(subText) : {};
-      } catch (e) {
-        console.error("submit JSON parse error:", e);
-        console.groupEnd();
-        throw new Error("Submit returned non-JSON body");
+      if (action === "new") {
+        current = null;
+        setRun({ phase: "signing" });
+        setLevels([]);
+        const receipt = await startJob({ file, title, mode, engine }, signal, update);
+        current = { ...receipt, title: title.trim() || file.name };
+        update({ job: current });
       }
-
-      console.log("submit payload:", okPayload);
-      const jid = okPayload?.jobId || null;
-      if (okPayload?.expectedKey)
-        console.log("expectedKey (submit):", okPayload.expectedKey);
-      if (okPayload?.expectedUrl)
-        console.log("expectedUrl (submit):", okPayload.expectedUrl);
-
-      if (jid) {
-        console.log("jobId:", jid);
-        setJobId(jid);
-        setStatus(`Job queued: ${jid}. Polling parent + CloudFront…`);
-
-        if (parentPollCancelRef.current) parentPollCancelRef.current();
-
-        console.log("Starting parent poller…");
-        makeAndStartParentPolling(jid);
-
-        console.log("Prefetching intensities for jobId:", jid);
-        loadIntensities(jid);
+      if (action === "probe") {
+        update({ phase: "checking", error: "" });
+        const found = await probeClassic(current, signal);
+        if (!found.length) throw new Error("No additional Classic files found yet.");
+        publish(found);
       } else {
-        console.warn("No jobId returned from submit; will rely on CF probe.");
-        setStatus("Submitted. No jobId returned; probing CloudFront…");
+        update({ phase: "processing", error: "" });
+        await followJob(current, signal, publish);
       }
-
-      console.groupEnd();
-      console.log(
-        `%cAll steps done. Elapsed: ${Math.round(now() - t0)}ms`,
-        "color:#555;"
-      );
+      update({ phase: "ready" });
     } catch (err) {
-      console.groupCollapsed(
-        "%c[ERROR] handleStart",
-        "color:#b00020;font-weight:bold;"
-      );
-      console.error("Error object:", err);
-      console.error("Message:", err?.message);
-      console.error("Stack:", err?.stack);
-      console.groupEnd();
-
-      setStatus(`Error: ${(err && err.message) || String(err)}`);
-
-      // stop parent poller (keep CF probe alive)
-      if (parentPollCancelRef.current) {
-        try {
-          parentPollCancelRef.current();
-        } catch {}
-        parentPollCancelRef.current = null;
-      }
+      if (signal.aborted) return;
+      if (err.code === "engine_unavailable") checkService();
+      if (mix && err.code === "invalid_source") uploads.current = new WeakMap();
+      update({
+        phase: current && !err.terminal ? "paused" : "failed",
+        error: err.message || "Couldn’t reach the API.",
+        reference: err.jobId,
+        ...(err.billing && { billing: err.billing, balance: err.balance }),
+      });
+    } finally {
+      if (work.current === controller) work.current = null;
     }
   }
 
-  /* ---------------------------------- UI ---------------------------------- */
+  function pause() {
+    work.current?.abort();
+    work.current = null;
+    setRun(previous => ({ ...previous, phase: "paused", error: "" }));
+  }
 
+  const status = !access ? "Checking API" : missingKey ? "Set up API key" :
+    access.offline ? "Check connection" : access.mix && access.native ? "All engines available" :
+    access.mix ? "Classic + Mix" : access.native ? "Classic + Master" : "Classic API";
+  const action = mix ? (quote && !low ? "confirm" : "quote") : "new";
+  const label = mix ? (action === "confirm" ? "Confirm mix" : low ? "Refresh" : "Upload & quote") : job ? "Master again" : "Master track";
+  const phaseLabel = mix && phase === "processing" ? "Mixing stems" : mix && phase === "ready" ? "Mix ready" : phases[phase];
   return (
-    <main style={{ maxWidth: 840, margin: "40px auto", padding: 16 }}>
-      <nav
-        style={{
-          display: "flex",
-          justifyContent: "flex-end",
-          marginBottom: 16,
-        }}
-      >
-        <Link
-          href="/mastering-docs"
-          style={{
-            color: "#2563eb",
-            textDecoration: "none",
-            fontWeight: 600,
-          }}
-        >
-          Mastering Docs
-        </Link>
-      </nav>
-      <h1 style={{ fontSize: 28, marginBottom: 12 }}>
-        Chosen Masters — B2B Mastering Demo
-      </h1>
-      <p style={{ color: "#555", marginBottom: 24 }}>
-        Upload via signed URL, submit for mastering, then watch CloudFront for
-        outputs. This build also shows expected paths and an intensity ladder.
-      </p>
-
-      <div
-        {...getRootProps()}
-        style={{
-          border,
-          borderRadius: 12,
-          padding: 24,
-          textAlign: "center",
-          cursor: "pointer",
-          marginBottom: 16,
-          background: isDragActive ? "#eef2ff" : "#f9fafb",
-        }}
-      >
-        <input {...getInputProps()} />
-        <strong>
-          {isDragActive ? "Release to drop" : "Drag & drop your audio here"}
-        </strong>
-        <div style={{ fontSize: 12, color: "#6b7280", marginTop: 6 }}>
-          Supported: WAV, AIFF, MP3, FLAC, OGG, M4A
+    <main className="wrap studio">
+      <div className="intro between">
+        <div>
+          <h1>Mastering studio<span>.</span></h1>
+          <p>Master a track or blend individual stems into a finished mix.</p>
         </div>
-      </div>
-
-      <label style={{ display: "block", marginBottom: 8 }}>
-        Track Title
-        <input
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          placeholder="My Track"
-          style={{
-            display: "block",
-            width: "100%",
-            marginTop: 6,
-            padding: "10px 12px",
-            borderRadius: 8,
-            border: "1px solid #e5e7eb",
-          }}
-        />
-      </label>
-
-      <label style={{ display: "block", marginBottom: 16 }}>
-        Mode
-        <select
-          value={mode}
-          onChange={(e) => setMode(e.target.value)}
-          style={{
-            display: "block",
-            width: "100%",
-            marginTop: 6,
-            padding: "10px 12px",
-            borderRadius: 8,
-            border: "1px solid #e5e7eb",
-            background: "white",
-          }}
-        >
-          <option value="process">process (Modern)</option>
-          <option value="lite">lite (Open)</option>
-          <option value="warm">warm (Powerful)</option>
-        </select>
-      </label>
-
-      <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
-        <button
-          onClick={handleStart}
-          disabled={!file}
-          style={{
-            padding: "12px 16px",
-            borderRadius: 10,
-            border: "1px solid #111827",
-            background: file ? "#111827" : "#6b7280",
-            color: "white",
-            cursor: file ? "pointer" : "not-allowed",
-          }}
-        >
-          {file ? "Start Mastering" : "Select a file first"}
+        <button className="availability" onClick={checkService} title="Refresh API availability">
+          <i data-ok={Boolean(access && !missingKey && !access.offline)} /> {status} <Icon name="replace" />
         </button>
-        {/* 
-        <button
-          onClick={startCfProbe}
-          style={{
-            padding: "12px 16px",
-            borderRadius: 10,
-            border: "1px solid #4b5563",
-            background: "white",
-            color: "#111827",
-          }}
-          title="Run CloudFront probe now"
-        >
-          Force Probe
-        </button> */}
       </div>
 
-      {progress > 0 && progress < 100 && (
-        <div style={{ marginTop: 8 }}>
-          <div style={{ fontSize: 12, marginBottom: 6 }}>
-            Uploading: {progress}%
+      <div className="console">
+        <section className="source section" aria-labelledby="source-title">
+          <div className="between heading">
+            <h2 id="source-title"><span>01</span> {mix ? "Your stems" : "Your track"}</h2>
+            {mix && stems.length > 0 && <button disabled={locked} className="textBtn" onClick={() => editStems([])}>Clear stems <Icon name="close" /></button>}
+            {!mix && source && <div className="fileActions">
+              <button disabled={busy} className="textBtn" onClick={open}><Icon name="replace" /> Replace</button>
+              <button disabled={busy} aria-label="Remove track" className="textBtn" onClick={() => select(null)}><Icon name="close" /></button>
+            </div>}
           </div>
-          <div style={{ height: 10, background: "#e5e7eb", borderRadius: 999 }}>
-            <div
-              style={{
-                width: `${progress}%`,
-                height: "100%",
-                background: "#4f46e5",
-                borderRadius: 999,
-                transition: "width .2s",
-              }}
-            />
+          {mix ? <>
+            <div {...getRootProps({ className: "drop" + (stems.length ? " loaded" : "") + (isDragActive ? " dragging" : ""),
+              role: "button", "aria-label": "Add WAV stems" })}>
+              <input {...getInputProps()} />
+              <Record playing={playing} />
+              <div className="dropText">
+                <h3>{isDragActive ? "Drop to add stems" : stems.length ? "Add WAV stems" : "Drop your stems here"}</h3>
+                <p>{stems.length ? stems.length + " of 12 · " + (stems.reduce((sum, stem) => sum + stem.file.size, 0) / 1048576).toFixed(2) + " MiB" :
+                  "2–12 aligned WAV files · 500 MiB combined"}</p>
+                {!stems.length && <span className="secondary"><Icon name="upload" /> Browse files</span>}
+              </div>
+            </div>
+            {stems.length > 0 && <>
+              <label className="titleInput">Mix title
+                <input value={mixTitle} placeholder="Untitled mix" disabled={locked} maxLength={160}
+                  onChange={e => { resetMix(); setMixTitle(e.target.value); }} />
+              </label>
+              {levels.length > 0 && <Player levels={levels} job={job} playing={playing} setPlaying={setPlaying} />}
+              <StemRack stems={stems} disabled={locked} change={editStems} results={run.billing?.stems} />
+            </>}
+          </> : <>
+          <div {...getRootProps({ className: "drop" + (file ? " loaded" : "") + (isDragActive ? " dragging" : ""),
+            role: "button", "aria-label": file ? "Replace audio file" : "Choose or drop an audio file" })}>
+            <input {...getInputProps()} />
+            <Record playing={playing} />
+            <div className="dropText">
+              <h3>{isDragActive ? "Drop to load track" : file?.name || "Drop your track here"}</h3>
+              <p>{file ? (file.size / 1048576).toFixed(2) + " MiB  ·  " + file.name.split(".").pop().toUpperCase()
+                : native ? "WAV only · Up to 500 MiB" : "WAV, AIFF, MP3, FLAC, OGG or M4A · 500 MiB max"}</p>
+              {!file && <span className="secondary"><Icon name="upload" /> Browse files</span>}
+            </div>
           </div>
-        </div>
-      )}
+          {source && <>
+            <label className="titleInput">Track title
+              <input value={title} placeholder="Untitled" disabled={busy} onChange={e => setTitle(e.target.value)} maxLength={160} />
+            </label>
+            <Player key={source.url} file={file} original={source.url} levels={levels} job={job}
+              playing={playing} setPlaying={setPlaying} />
+          </>}
+          </>}
+          {(notice || problem) && <p role="alert">{notice || problem}</p>}
+        </section>
 
-      <div style={{ marginTop: 12, color: "#111827", whiteSpace: "pre-wrap" }}>
-        {status}
-      </div>
-
-      {jobId && !downloadUrl && (
-        <div style={{ marginTop: 6, fontSize: 12, color: "#6b7280" }}>
-          Job ID: {jobId}
-        </div>
-      )}
-
-      {/* Intensity UI (only when /audio data exists) */}
-      {(originalFromAPI || intensities.length > 0) && (
-        <div
-          style={{
-            marginTop: 16,
-            padding: 10,
-            border: "1px solid #e5e7eb",
-            borderRadius: 10,
-          }}
-        >
-          <div style={{ fontSize: 13, marginBottom: 6, color: "#374151" }}>
-            Intensity
+        <section className={"section settings" + (mix ? " mixSettings" : "")} aria-labelledby="engine-title">
+          <div className="heading"><h2 id="engine-title"><span>02</span> Processing engine</h2></div>
+          <div className="engineList" role="group" aria-label="Processing engine">
+            {engines.map(choice => (
+              <button key={choice.id} className="engine" disabled={locked} onClick={() => changeEngine(choice.id)}
+                aria-pressed={engine === choice.id}>
+                <span className="engineIcon"><Icon name={choice.icon} /></span>
+                <span><strong>{choice.name}</strong><small>{choice.description}</small></span>
+                <span className="cost">{choice.id === MIX ? "Metered" : choice.cost + (choice.cost === 1 ? " credit" : " credits")}</span>
+                <span aria-hidden="true" className="radio" />
+              </button>
+            ))}
           </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button
-              onClick={() => {
-                setIsOriginal(true);
-              }}
-              style={{
-                padding: "8px 10px",
-                borderRadius: 8,
-                border: "1px solid #e5e7eb",
-                background: isOriginal ? "#111827" : "white",
-                color: isOriginal ? "white" : "#111827",
-              }}
-              title="Original"
-            >
-              Original
+          {mix ? <div className="tone">
+            <h3>Automatic stem matching</h3>
+            <p>Export every part from the same start point and at the same sample rate. Let the detector choose from 22 roles or pick a role yourself.</p>
+            <Slider label="Drum sidechain" name="Drum sidechain depth" min={0} max={42} step={1}
+              text={amountPercent + "%"} value={amountPercent} disabled={locked}
+              change={value => { resetMix(); setAmountPercent(value); }} />
+            <p>Duck other parts when the drums hit. Set to 0% to turn it off.</p>
+            {unavailable && !missingKey && access && <p role="status">This API hasn’t confirmed Chosen Mix yet. <button onClick={checkService}>Check again</button></p>}
+          </div> : native ? <div className="tone">
+            <h3>Classic Three Band</h3>
+            <p>One 24-bit WAV at your source sample rate. Use a mono or stereo WAV, 22.05–192 kHz.</p>
+            {unavailable && !missingKey && access && <p role="status">This API hasn’t confirmed Chosen Master yet. <button onClick={checkService}>Check again</button></p>}
+          </div> : <div className="tone">
+            <h3>Sound profile</h3>
+            <div role="group" aria-label="Classic sound profile" className="segmented">
+              {Object.entries(modes).map(([key, label]) => <button key={key} aria-pressed={mode === key}
+                disabled={busy} onClick={() => setMode(key)}>{label}</button>)}
+            </div>
+            <p>{descriptions[mode]}</p>
+          </div>}
+          {missingKey && <p className="setup">Add <code>CM_API_KEY</code> to <code>.env.local</code> to enable mastering. <Link href="/mastering-docs#setup">Setup guide</Link></p>}
+          {quote && <QuoteCard quote={quote} />}
+          <div className="action">
+            <button className="primary" onClick={() => runJob(action)}
+              disabled={busy || !enough || Boolean(problem) || missingKey || unavailable || !access || phase === "paused"}>
+              <span>{busy ? phaseLabel : label}</span>
+              <span>{phase === "uploading" ? run.percent + "%" : mix && busy ? "" : price} {!busy && <Icon name="arrow" />}</span>
             </button>
-
-            {intensities.map((it) => (
-              <button
-                key={`L${it.level}`}
-                disabled={!it.available}
-                onClick={() => {
-                  if (!it.available || !it.url) return;
-                  setIsOriginal(false);
-                  setSelectedIntensityLevel(it.level);
-                  const idx = masteredFiles.findIndex((u) => u === it.url);
-                  if (idx >= 0) setSelectedMasteredIndex(idx);
-                  else {
-                    setMasteredFiles((prev) => [it.url, ...prev]);
-                    setSelectedMasteredIndex(0);
-                  }
-                }}
-                style={{
-                  padding: "8px 10px",
-                  borderRadius: 8,
-                  border: "1px solid #e5e7eb",
-                  background:
-                    !isOriginal && selectedIntensityLevel === it.level
-                      ? "#111827"
-                      : "white",
-                  color:
-                    !isOriginal && selectedIntensityLevel === it.level
-                      ? "white"
-                      : "#111827",
-                  opacity: it.available ? 1 : 0.5,
-                  cursor: it.available ? "pointer" : "not-allowed",
-                }}
-                title={
-                  it.available ? `Play level ${it.level}` : "Not available yet"
-                }
-              >
-                L{it.level}
-              </button>
-            ))}
+            {phase === "uploading" && <progress aria-label="Upload progress" max="100" value={run.percent} />}
+            {phase === "paused" && <p>Resume the current job below.</p>}
+            {mix && !quote && !busy && phase !== "paused" && <p>{enough ? "Review the maximum before spending credits." : "Choose at least two aligned WAVs to get a quote."}</p>}
+            {!mix && !phase && <p>{file ? "Starting a job uses API credits." : "Choose a track to start mastering."}</p>}
           </div>
-          <div style={{ marginTop: 6, fontSize: 12, color: "#6b7280" }}>
-            {selectedIntensityLevel
-              ? `Playing Level ${selectedIntensityLevel}`
-              : isOriginal
-              ? "Playing Original"
-              : "Select an intensity to A/B"}
-          </div>
-          {!!requestedLevels.length && (
-            <div style={{ marginTop: 6, fontSize: 12, color: "#6b7280" }}>
-              Requested: L{requestedLevels.join(", ")}
-            </div>
-          )}
+        </section>
+      </div>
+      {phase && phase !== "quoted" && <section className="receipt" aria-label="Mastering job">
+        <div>
+          <h3 role="status">{phaseLabel}{job && " · " + (job.engine === MIX ? "Chosen Mix" : job.engine === CHOSEN ? "Chosen Master" : "Classic / " + modes[job.mode])}</h3>
+          {error && <p role="alert">{error}</p>}
+          {run.billing && <p>
+            {Number.isFinite(run.billing.chargedCredits)
+              ? <><b>{run.billing.chargedCredits.toFixed(2)} credits charged</b>
+                {Number.isFinite(run.billing.processingMs) && " · " + (run.billing.processingMs / 1000).toFixed(3) + " processing seconds"}
+                {" · "}{run.billing.releasedCredits} returned from {run.billing.maxCredits} reserved</>
+              : <>{run.billing.maxCredits} credits reserved</>}
+          </p>}
+          {phase === "paused" && <p>Pausing checks leaves the job running. Resume checks without spending more credits.</p>}
+          {(job?.jobId || run.reference) && <p className="jobId">Job {job?.jobId || run.reference}
+            {Number.isFinite(run.balance) ? <> · {run.balance} credits remaining</> : Number.isFinite(job?.balance) && <> · {job.balance} credits after submission</>}</p>}
         </div>
-      )}
-
-      {(originalPreviewUrl || originalFromAPI || masteredFiles.length > 0) && (
-        <div style={{ marginTop: 16 }}>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            {(originalPreviewUrl || originalFromAPI) && (
-              <button
-                onClick={() => setIsOriginal(true)}
-                style={{
-                  padding: "8px 10px",
-                  borderRadius: 8,
-                  border: "1px solid #e5e7eb",
-                  background: isOriginal ? "#111827" : "white",
-                  color: isOriginal ? "white" : "#111827",
-                }}
-              >
-                Original {originalFromAPI ? "" : "(Local)"}
-              </button>
-            )}
-            {masteredFiles.map((u, i) => (
-              <button
-                key={u}
-                onClick={() => {
-                  setSelectedMasteredIndex(i);
-                  setIsOriginal(false);
-                }}
-                style={{
-                  padding: "8px 10px",
-                  borderRadius: 8,
-                  border: "1px solid #e5e7eb",
-                  background:
-                    !isOriginal && selectedMasteredIndex === i
-                      ? "#111827"
-                      : "white",
-                  color:
-                    !isOriginal && selectedMasteredIndex === i
-                      ? "white"
-                      : "#111827",
-                }}
-              >
-                Master v{i + 1}
-              </button>
-            ))}
-          </div>
-
-          <div style={{ marginTop: 10 }}>
-            <audio
-              key={
-                (isOriginal
-                  ? originalFromAPI || originalPreviewUrl
-                  : masteredFiles[selectedMasteredIndex]) || "empty"
-              }
-              controls
-              crossOrigin="anonymous"
-              src={
-                isOriginal
-                  ? originalFromAPI || originalPreviewUrl || undefined
-                  : masteredFiles[selectedMasteredIndex] || undefined
-              }
-              style={{ width: "100%" }}
-            />
-          </div>
+        <div className="jobActions">
+          {busy && job && <button className="secondary" onClick={pause}>Pause checks</button>}
+          {!busy && job && phase !== "failed" && <>
+            {(phase === "paused" || (job.engine === CLASSIC && levels.length < 5)) &&
+              <button className="secondary" onClick={() => runJob("resume")}>Check job</button>}
+            {job.engine === CLASSIC && <button className="textBtn" onClick={() => runJob("probe")}>Check CloudFront</button>}
+          </>}
         </div>
-      )}
-
-      {downloadUrl && (
-        <div style={{ marginTop: 16 }}>
-          {availableDownloadFormats.length > 0 && (
-            <div
-              style={{
-                marginBottom: 8,
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                fontSize: 12,
-                color: "#374151",
-              }}
-            >
-              <span>Download format:</span>
-              {availableDownloadFormats.length > 1 ? (
-                <select
-                  value={downloadFormat || availableDownloadFormats[0].value}
-                  onChange={(e) =>
-                    setDownloadFormat(e.target.value.toLowerCase())
-                  }
-                  style={{
-                    padding: "4px 8px",
-                    borderRadius: 6,
-                    border: "1px solid #d1d5db",
-                    background: "white",
-                    color: "#111827",
-                  }}
-                >
-                  {availableDownloadFormats.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <span style={{ fontWeight: 500 }}>
-                  {availableDownloadFormats[0].label}
-                </span>
-              )}
-            </div>
-          )}
-          <a
-            href={downloadUrl}
-            target="_blank"
-            rel="noreferrer"
-            style={{
-              display: "inline-block",
-              padding: "10px 14px",
-              borderRadius: 10,
-              background: "#10b981",
-              color: "white",
-              textDecoration: "none",
-            }}
-            download={
-              title
-                ? `${title}.${(
-                    downloadFormat ||
-                    baseDownloadExtension ||
-                    "mp3"
-                  ).toLowerCase()}`
-                : undefined
-            }
-          >
-            Download Mastered File
-          </a>
-          <div style={{ fontSize: 12, color: "#6b7280", marginTop: 6 }}>
-            CloudFront link remains available ~30 days — save what you want to
-            keep.
-          </div>
-        </div>
-      )}
+      </section>}
+      <footer><span>Chosen Masters · Mastering API</span><Link href="/mastering-docs">Integration guide <Icon name="arrow" /></Link></footer>
     </main>
   );
 }

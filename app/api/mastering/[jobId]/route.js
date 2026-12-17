@@ -57,9 +57,6 @@ export async function GET(request, context) {
     return r;
   }
 
-  console.log("[/api/mastering/[jobId]] parentBase:", parentBase);
-  console.log("[/api/mastering/[jobId]] jobId:", jobId);
-
   const hdrs = buildMasteringHeaders(request);
 
   const url = new URL(request.url);
@@ -96,12 +93,6 @@ export async function GET(request, context) {
     upstream.headers.get("x-request-id") ||
     upstream.headers.get("x-amzn-requestid") ||
     "";
-
-  console.log("[/api/mastering/[jobId]] upstream status:", upstream.status);
-  try {
-    const peek = text.length > 200 ? `${text.slice(0, 200)}…` : text;
-    console.log("[/api/mastering/[jobId]] upstream body (peek):", peek);
-  } catch {}
 
   const r = new Response(text || "{}", {
     status: upstream.status || 502,
